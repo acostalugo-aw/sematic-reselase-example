@@ -1,0 +1,268 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - master
+      - develop
+    paths-ignore:
+      - '*.md'
+      - '.github/**'
+      - '!.github/workflows/**'
+  workflow_dispatch:
+
+env:
+  IMAGE_NAME: aw-payments-service-notifications
+  FILE_PATH: applications/payments-service-poc/values.yaml
+  FILE_PATH_PRD: applications/payments-service/values.yaml
+  PROPERTY_PATH: applications.notifications_service.image
+  DOCKER_REGISTRY: ghcr.io
+  DOCKER_USERNAME: ${{ github.repository_owner }}
+  DOCKER_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+  DEPLOY_REPO_PRD: AndeanWideCapital/SRE-AW-PRD_AWS
+  DEPLOY_REPO_DEV: AndeanWideCapital/SRE-AW-DEV
+  PACKAGE_PAT: ${{ secrets.PACKAGE_PAT }}
+  NODE_AUTH_TOKEN: ${{ secrets.PACKAGE_PAT }}
+
+permissions:
+  packages: write
+  contents: write
+  actions: read
+  id-token: write
+
+jobs:
+  test:
+    name: Test Application
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Remove npmrc
+        run: rm -f ~/.npmrc
+
+      - name: Configure npm auth
+        run: |
+          echo "@andeanwidecapital:registry=https://npm.pkg.github.com" >> ~/.npmrc
+          echo "//npm.pkg.github.com/:_authToken=${{ env.PACKAGE_PAT }}" >> ~/.npmrc
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+          run_install: false
+
+      - name: Use Node.js + configure GitHub Packages auth
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: https://npm.pkg.github.com
+          scope: '@andeanwidecapital'
+
+      - name: Install dependencies
+        run: pnpm install
+
+      - name: Run linting
+        run: pnpm run lint
+
+      - name: Run tests
+        run: pnpm run test
+
+  release:
+    name: Semantic Release
+    runs-on: ubuntu-latest
+    needs: test
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+    outputs:
+      new_version: ${{ steps.get-version.outputs.new_version }}
+      branch: ${{ steps.get-branch.outputs.branch }}
+      released: ${{ steps.semantic-release.outputs.new_release_published }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Get branch name
+        id: get-branch
+        run: echo "branch=${GITHUB_REF#refs/heads/}" >> $GITHUB_OUTPUT
+
+      - name: Remove npmrc
+        run: rm -f ~/.npmrc
+
+      - name: Configure npm auth
+        run: |
+          echo "@andeanwidecapital:registry=https://npm.pkg.github.com" >> ~/.npmrc
+          echo "//npm.pkg.github.com/:_authToken=${{ env.PACKAGE_PAT }}" >> ~/.npmrc
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+          run_install: false
+
+      - name: Use Node.js + configure GitHub Packages auth
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: https://npm.pkg.github.com
+          scope: '@andeanwidecapital'
+
+      - name: Install dependencies
+        run: pnpm install
+
+      - name: Run semantic-release
+        id: semantic-release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NPM_TOKEN: ${{ env.PACKAGE_PAT }}
+        run: npx semantic-release
+
+      - name: Get new version
+        id: get-version
+        run: |
+          BRANCH=${GITHUB_REF#refs/heads/}
+          NEW_VERSION=$(node -p "require('./package.json').version")
+
+          # For non-production branches, add suffixes if no release was published
+          if [[ "${{ steps.semantic-release.outputs.new_release_published }}" != "true" ]]; then
+            if [[ "$BRANCH" == "uat" ]]; then
+              NEW_VERSION="$NEW_VERSION-uat.${{ github.run_number }}"
+            elif [[ "$BRANCH" == "sandbox" ]]; then
+              NEW_VERSION="$NEW_VERSION-sandbox.${{ github.run_number }}"
+            elif [[ "$BRANCH" != "main" && "$BRANCH" != "master" ]]; then
+              NEW_VERSION="$NEW_VERSION-dev.${{ github.run_number }}"
+            fi
+          fi
+
+          echo "new_version=$NEW_VERSION" >> $GITHUB_OUTPUT
+          echo "New version: $NEW_VERSION"
+
+  build:
+    name: Build Docker Image
+    runs-on: ubuntu-latest
+    needs: release
+    outputs:
+      new_version: ${{ needs.release.outputs.new_version }}
+      branch: ${{ needs.release.outputs.branch }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up QEMU for multi-architecture builds
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: 'arm64,amd64'
+
+      - name: Configure Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.DOCKER_REGISTRY }}
+          username: ${{ env.DOCKER_USERNAME }}
+          password: ${{ env.DOCKER_PASSWORD }}
+
+      - name: Create lowercase owner name
+        id: lowercase-owner
+        run: echo "owner=$(echo ${{ github.repository_owner }} | tr '[:upper:]' '[:lower:]')" >> $GITHUB_OUTPUT
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64,linux/arm64
+          build-args: |
+            GITHUB_TOKEN=${{ env.PACKAGE_PAT }}
+          tags: |
+            ${{ env.DOCKER_REGISTRY }}/${{ steps.lowercase-owner.outputs.owner }}/${{ env.IMAGE_NAME }}:${{ needs.release.outputs.new_version }}
+            ${{ env.DOCKER_REGISTRY }}/${{ steps.lowercase-owner.outputs.owner }}/${{ env.IMAGE_NAME }}:latest-${{ needs.release.outputs.branch }}
+          cache-from: type=registry,ref=${{ env.DOCKER_REGISTRY }}/${{ steps.lowercase-owner.outputs.owner }}/${{ env.IMAGE_NAME }}:buildcache
+          cache-to: type=registry,ref=${{ env.DOCKER_REGISTRY }}/${{ steps.lowercase-owner.outputs.owner }}/${{ env.IMAGE_NAME }}:buildcache,mode=max
+
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      # Determine which deployment repository to use based on branch
+      - name: Set deployment repository
+        id: set-deploy-repo
+        run: |
+          BRANCH="${{ needs.build.outputs.branch }}"
+          echo "Branch: $BRANCH"
+
+          if [[ "$BRANCH" == "main" || "$BRANCH" == "master" ]]; then
+            echo "deploy_repo=${{ env.DEPLOY_REPO_PRD }}" >> $GITHUB_OUTPUT
+          elif [[ "$BRANCH" == "uat" ]]; then
+            echo "deploy_repo=${{ env.DEPLOY_REPO_UAT }}" >> $GITHUB_OUTPUT
+          elif [[ "$BRANCH" == "sandbox" ]]; then
+            echo "deploy_repo=${{ env.DEPLOY_REPO_SANDBOX }}" >> $GITHUB_OUTPUT
+          elif [[ "$BRANCH" == "develop" ]]; then
+            echo "deploy_repo=${{ env.DEPLOY_REPO_DEV }}" >> $GITHUB_OUTPUT
+          else
+            echo "deploy_repo=${{ env.DEPLOY_REPO_DEV }}" >> $GITHUB_OUTPUT
+            echo "Warning: Using develop deployment repository as fallback for branch: $BRANCH"
+          fi
+
+          echo "Selected deployment repository: $(cat $GITHUB_OUTPUT | grep deploy_repo)"
+
+      # Checkout the deployment repository
+      - name: Checkout deployment repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.set-deploy-repo.outputs.deploy_repo }}
+          token: ${{ secrets.DEPLOY_REPO_TOKEN }}
+          ref: master
+          path: deploy-repo
+
+      - name: Install yq (YAML CLI)
+        run: |
+          sudo wget -qO /usr/local/bin/yq "https://github.com/mikefarah/yq/releases/download/v4.44.1/yq_linux_amd64"
+          sudo chmod +x /usr/local/bin/yq
+
+      - name: Create lowercase owner name
+        id: lowercase-owner
+        run: echo "owner=$(echo ${{ github.repository_owner }} | tr '[:upper:]' '[:lower:]')" >> $GITHUB_OUTPUT
+
+      - name: Update deployment configuration
+        run: |
+          cd deploy-repo
+          # Determine file path based on branch
+          BRANCH="${{ needs.build.outputs.branch }}"
+          if [ "$BRANCH" = "main" ] || [ "$BRANCH" = "master" ]; then
+            FILE_PATH="${{ env.FILE_PATH_PRD }}"
+          else
+            FILE_PATH="${{ env.FILE_PATH }}"
+          fi
+          # The property path within the YAML file to update
+          PROPERTY_PATH="${{ env.PROPERTY_PATH }}"
+          # The new version from the build job
+          NEW_VERSION="${{ needs.build.outputs.new_version }}"
+
+          echo "Updating file: $FILE_PATH, property: $PROPERTY_PATH with version: $NEW_VERSION"
+
+          # Check if file exists
+          if [ -f "$FILE_PATH" ]; then
+             # Update YAML property using yq for reliable nested key editing
+             yq -i e "(.${PROPERTY_PATH}) = \"${{ env.DOCKER_REGISTRY }}/${{ steps.lowercase-owner.outputs.owner }}/${{ env.IMAGE_NAME }}:${NEW_VERSION}\"" "$FILE_PATH"
+
+             # Commit and push only if the file actually changed
+             if ! git diff --quiet "$FILE_PATH"; then
+               git config --local user.email "soporte@andeanwide.com"
+               git config --local user.name "Andean Wide Capital"
+               git add "$FILE_PATH"
+               git commit -m "Update ${{ env.IMAGE_NAME }} to v$NEW_VERSION"
+               git push
+               echo "Successfully updated deployment configuration"
+             else
+               echo "No changes detected in deployment configuration"
+             fi
+          else
+            echo "Error: File path $FILE_PATH not found"
+            exit 1
+          fi
